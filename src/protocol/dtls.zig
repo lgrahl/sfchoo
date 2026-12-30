@@ -1101,21 +1101,15 @@ const ServerExpectClientHello = struct {
 
     const Retransmitter = struct {
         epoch_0_record: retransmission.BufferedRecord,
-        epoch_2_record: ?struct {
-            handshake_cipher: crypto.HandshakeCipher.Variant,
-            copy: retransmission.BufferedRecord,
-        },
+        epoch_2_record: retransmission.BufferedRecord,
 
         fn retransmit(
             self: @This(),
             local_record_sn: *integer.SequenceNumber(u48),
+            handshake_cipher: crypto.HandshakeCipher.Variant,
             outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
-        ) ![2]?std.Io.Writer {
-            if (self.epoch_2_record == null) {
-                log.debug("Retransmitting hello retry request", .{});
-            } else {
-                log.debug("Retransmitting server hello, [...], finished", .{});
-            }
+        ) ![2]std.Io.Writer {
+            log.debug("Retransmitting server hello, [...], finished", .{});
 
             // Retransmit server hello.
             var epoch_0_writer = std.Io.Writer.fixed(&outgoing_buffers[0]);
@@ -1126,34 +1120,28 @@ const ServerExpectClientHello = struct {
             );
 
             // Retransmit encrypted extensions, [...], finished.
-            const maybe_epoch_2_writer = if (self.epoch_2_record) |epoch_2_record| epoch_2_writer: {
-                var epoch_2_writer = std.Io.Writer.fixed(&outgoing_buffers[1]);
-                retransmission.rewriteEpoch2Record(
-                    .server,
-                    epoch_2_record.copy.buffered(),
-                    local_record_sn.next() catch return error.RetryAttemptsExceeded,
-                    epoch_2_record.handshake_cipher,
-                    &epoch_2_writer,
-                );
-                break :epoch_2_writer epoch_2_writer;
-            } else null;
-            return .{ epoch_0_writer, maybe_epoch_2_writer };
+            var epoch_2_writer = std.Io.Writer.fixed(&outgoing_buffers[1]);
+            retransmission.rewriteEpoch2Record(
+                .server,
+                self.epoch_2_record.buffered(),
+                local_record_sn.next() catch return error.RetryAttemptsExceeded,
+                handshake_cipher,
+                &epoch_2_writer,
+            );
+            return .{ epoch_0_writer, epoch_2_writer };
         }
     };
 
     crypto_material: handshake.CryptoMaterial,
     message_reassembler: ?handshake.MessageReassembler = null,
-    retry_request_context: ?struct {
-        transcript: crypto.Transcript.Variant,
-        retransmitter: ServerExpectClientHello.Retransmitter,
-    } = null,
+    retry_request_transcript: ?crypto.Transcript.Variant = null,
 
     fn respondFlight(
         context: *handshake.Context,
         crypto_material: handshake.CryptoMaterial,
         transcript: *crypto.Transcript.Variant,
         key_share: KeyShare,
-        base_handshake_sequence_number: u1,
+        handshake_sn_base: u1,
         outgoing_writers: *[2]std.Io.Writer,
     ) !struct { crypto.HandshakeCipher.Variant, Retransmitter } {
         // Respond with a server hello.
@@ -1232,7 +1220,7 @@ const ServerExpectClientHello = struct {
                     .handshake_header = .{
                         .type = .server_hello,
                         .length = @intCast(server_hello.len),
-                        .sequence_number = @as(u16, base_handshake_sequence_number) + 0,
+                        .sequence_number = @as(u16, handshake_sn_base) + 0,
                         .fragment_length = @intCast(server_hello.len),
                     },
                 }),
@@ -1281,7 +1269,7 @@ const ServerExpectClientHello = struct {
                 handshake.MessageHeader{
                     .type = .encrypted_extensions,
                     .length = EncryptedExtensions.length,
-                    .sequence_number = @as(u16, base_handshake_sequence_number) + 1,
+                    .sequence_number = @as(u16, handshake_sn_base) + 1,
                     .fragment_length = EncryptedExtensions.length,
                 },
                 .big,
@@ -1323,7 +1311,7 @@ const ServerExpectClientHello = struct {
                 handshake.MessageHeader{
                     .type = .certificate_request,
                     .length = CertificateRequest.length,
-                    .sequence_number = @as(u16, base_handshake_sequence_number) + 2,
+                    .sequence_number = @as(u16, handshake_sn_base) + 2,
                     .fragment_length = CertificateRequest.length,
                 },
                 .big,
@@ -1416,7 +1404,7 @@ const ServerExpectClientHello = struct {
                 @as(handshake.MessageHeader, .{
                     .type = .certificate,
                     .length = @intCast(length),
-                    .sequence_number = @as(u16, base_handshake_sequence_number) + 3,
+                    .sequence_number = @as(u16, handshake_sn_base) + 3,
                     .fragment_length = @intCast(length),
                 }),
                 .big,
@@ -1460,7 +1448,7 @@ const ServerExpectClientHello = struct {
                 @as(handshake.MessageHeader, .{
                     .type = .certificate_verify,
                     .length = @intCast(handshake.fragments.CertificateVerifyHeader.length + der_signature.len),
-                    .sequence_number = @as(u16, base_handshake_sequence_number) + 4,
+                    .sequence_number = @as(u16, handshake_sn_base) + 4,
                     .fragment_length = @intCast(handshake.fragments.CertificateVerifyHeader.length + der_signature.len),
                 }),
                 .big,
@@ -1485,7 +1473,7 @@ const ServerExpectClientHello = struct {
                 @as(handshake.MessageHeader, .{
                     .type = .finished,
                     .length = @intCast(verify_data_length),
-                    .sequence_number = @as(u16, base_handshake_sequence_number) + 5,
+                    .sequence_number = @as(u16, handshake_sn_base) + 5,
                     .fragment_length = @intCast(verify_data_length),
                 }),
                 .big,
@@ -1517,10 +1505,7 @@ const ServerExpectClientHello = struct {
         // Create the retransmitter.
         const retransmitter: Retransmitter = .{
             .epoch_0_record = retransmission.BufferedRecord.from(epoch_0_record),
-            .epoch_2_record = .{
-                .handshake_cipher = handshake_cipher,
-                .copy = epoch_2_record,
-            },
+            .epoch_2_record = epoch_2_record,
         };
         return .{ handshake_cipher, retransmitter };
     }
@@ -1529,7 +1514,7 @@ const ServerExpectClientHello = struct {
         local_record_sn: *integer.SequenceNumber(u48),
         transcript: *crypto.Transcript.Variant,
         outgoing_writer: *std.Io.Writer,
-    ) Retransmitter {
+    ) void {
         // Respond with a hello retry request.
         const KeyShareExtension = packed struct {
             group: std.crypto.tls.NamedGroup = .x25519_ml_kem768,
@@ -1585,12 +1570,6 @@ const ServerExpectClientHello = struct {
         switch (transcript.*) {
             inline else => |*transcript_| transcript_.update(.server_hello, [_][]const u8{hello_retry_request}),
         }
-
-        // Create the retransmitter.
-        return .{
-            .epoch_0_record = retransmission.BufferedRecord.from(outgoing_writer.buffered()),
-            .epoch_2_record = null,
-        };
     }
 
     fn handleClientHello(
@@ -1872,7 +1851,7 @@ const ServerExpectClientHello = struct {
             std.Io.Writer.fixed(&outgoing_buffers[1]),
         };
         const key_share = maybe_key_share orelse {
-            if (self.retry_request_context != null) {
+            if (context.remote_message_sn.value != 0) {
                 log.debug("Missing desired key share, already responded with hello retry request", .{});
                 return error.UnsupportedKeyShare;
             }
@@ -1885,7 +1864,7 @@ const ServerExpectClientHello = struct {
                     transcript_.update(.message_hash, [_][]const u8{&client_hello_transcript.hash.finalResult()});
                 },
             }
-            const retransmitter = respondHelloRetryRequest(
+            respondHelloRetryRequest(
                 &context.local_record_sn,
                 &transcript,
                 &outgoing_writers[0],
@@ -1893,10 +1872,7 @@ const ServerExpectClientHello = struct {
             return .{
                 .{ .server_expect_client_hello = .{
                     .crypto_material = self.crypto_material,
-                    .retry_request_context = .{
-                        .transcript = transcript,
-                        .retransmitter = retransmitter,
-                    },
+                    .retry_request_transcript = transcript,
                 } },
                 .{ outgoing_writers[0], null },
             };
@@ -1908,12 +1884,12 @@ const ServerExpectClientHello = struct {
         // to radically alter their client hello from the original one. We only check if the transcript's
         // tag matches (i.e. the cipher suite matches the originally selected one). This should have no
         // security implications. The client can intentionally shoot themselves in the foot but that's all.
-        if (self.retry_request_context) |retry_request_context| {
-            if (std.meta.activeTag(transcript) != std.meta.activeTag(retry_request_context.transcript)) {
+        if (self.retry_request_transcript) |retry_request_transcript| {
+            if (std.meta.activeTag(transcript) != std.meta.activeTag(retry_request_transcript)) {
                 log.debug("Mismatching cipher suite after a hello retry request", .{});
                 return error.CipherSuiteMismatch;
             }
-            transcript = retry_request_context.transcript;
+            transcript = retry_request_transcript;
         }
 
         // Update the transcript.
@@ -1928,7 +1904,7 @@ const ServerExpectClientHello = struct {
             self.crypto_material,
             &transcript,
             key_share,
-            if (self.retry_request_context == null) 0 else 1,
+            @intCast(context.remote_message_sn.value), // odd looking but not wrong!
             &outgoing_writers,
         );
 
@@ -1957,16 +1933,8 @@ const ServerExpectClientHello = struct {
         };
     }
 
-    inline fn handleTimeout(
-        self: *@This(),
-        context: *handshake.Context,
-        outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
-    ) !?[2]?std.Io.Writer {
-        const retry_request_context = self.retry_request_context orelse return null;
-        return try retry_request_context.retransmitter.retransmit(
-            &context.remote_record_sn,
-            outgoing_buffers,
-        );
+    inline fn handleTimeout(_: *@This(), _: *handshake.Context, _: *[2][packet.OutgoingPacket.capacity]u8) !@TypeOf(null) {
+        return null;
     }
 };
 
@@ -2083,15 +2051,17 @@ const ServerExpectCertificate = struct {
         };
     }
 
-    fn handleTimeout(
+    inline fn handleTimeout(
         self: *@This(),
         context: *handshake.Context,
         outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
     ) !?[2]?std.Io.Writer {
-        return try self.retransmitter.retransmit(
+        const outgoing_writers = try self.retransmitter.retransmit(
             &context.remote_record_sn,
+            self.handshake_cipher,
             outgoing_buffers,
         );
+        return .{ outgoing_writers[0], outgoing_writers[1] };
     }
 };
 
@@ -2188,6 +2158,10 @@ const ServerExpectCertificateVerify = struct {
             .application_cipher = self.application_cipher,
         };
     }
+
+    inline fn handleTimeout(_: *@This(), _: *handshake.Context, _: *[2][packet.OutgoingPacket.capacity]u8) !@TypeOf(null) {
+        return null;
+    }
 };
 
 const ServerExpectFinished = struct {
@@ -2235,6 +2209,10 @@ const ServerExpectFinished = struct {
         // Handle finished.
         try handleFinished(self.handshake_cipher, incoming_message);
         log.debug("Processed finished", .{});
+    }
+
+    inline fn handleTimeout(_: *@This(), _: *handshake.Context, _: *[2][packet.OutgoingPacket.capacity]u8) !@TypeOf(null) {
+        return null;
     }
 };
 
@@ -2477,11 +2455,8 @@ const HandshakePhase = struct {
     ) !struct { Timer, ?[2]?std.Io.Writer } {
         switch (self.state) {
             inline else => |*state| {
-                const CurrentState = @TypeOf(state.*);
-                if (!@hasDecl(CurrentState, "handleTimeout")) {
+                const outgoing_writers = try state.handleTimeout(&self.context, outgoing_buffers) orelse
                     return .{ .remove, null };
-                }
-                const outgoing_writers = try state.handleTimeout(&self.context, outgoing_buffers);
                 return .{ retransmission.Timer.default, outgoing_writers };
             },
         }
