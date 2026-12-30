@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub const meta = struct {
@@ -34,6 +35,20 @@ pub const Reader = struct {
     pub fn discardUnaligned(reader: *std.Io.Reader, comptime alignment: usize) std.Io.Reader.Error!void {
         const n = std.mem.alignForward(usize, reader.seek, alignment) - reader.seek;
         return reader.discardAll(n);
+    }
+
+    pub fn takeIntArray(
+        reader: *std.Io.Reader,
+        comptime T: type,
+        comptime endian: std.builtin.Endian,
+        n: usize,
+    ) std.Io.Reader.Error![]align(1) T {
+        const bytes = try reader.take(n * @divExact(@typeInfo(T).int.bits, 8));
+        const slice: []align(1) T = @ptrCast(bytes);
+        if (endian != builtin.cpu.arch.endian()) {
+            for (slice) |*value| std.mem.byteSwapAligned(T, .@"1", value);
+        }
+        return slice;
     }
 };
 

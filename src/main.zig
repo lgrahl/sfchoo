@@ -58,17 +58,6 @@ const Connection = struct {
         self.dtls.deinit();
     }
 
-    fn outgoingPacket(self: @This(), maybe_outgoing_writers: ?[2]?std.Io.Writer) ?packet.OutgoingPacket {
-        const to_address = self.ice.to orelse {
-            log.debug("Cannot handle packet before ICE is established", .{});
-            return null;
-        };
-        return if (maybe_outgoing_writers) |outgoing_writers| .{
-            .to = to_address,
-            .writers = outgoing_writers,
-        } else null;
-    }
-
     fn handleTimeout(
         self: *@This(),
         io: std.Io,
@@ -77,7 +66,7 @@ const Connection = struct {
         if (Timer.fired(io, self.timer.dtls)) {
             const timer, const outgoing_writers = try self.dtls.handleTimeout(outgoing_buffers);
             self.timer.updateDtls(io, timer);
-            return self.outgoingPacket(outgoing_writers);
+            return packet.OutgoingPacket.from(self.ice.to, outgoing_writers);
         }
         return null;
     }
@@ -162,10 +151,7 @@ const Connection = struct {
                     connection.timer.updateDtls(io, result.timer);
 
                     return .{
-                        .outgoing = if (result.outgoing_writers) |outgoing_writers| .{
-                            .to = to_address,
-                            .writers = outgoing_writers,
-                        } else null,
+                        .outgoing = packet.OutgoingPacket.from(to_address, result.outgoing_writers),
                         .done = processing_state.* == .done,
                     };
                 },

@@ -24,11 +24,18 @@ pub const OutgoingPacket = struct {
 
     pub const capacity = 1200;
 
+    pub fn from(maybe_to: ?std.Io.net.IpAddress, writers: [2]?std.Io.Writer) ?@This() {
+        // Shortcut for no-ops.
+        if (writers[0] == null) return null;
+
+        // Ensure we have a destination address.
+        const to_address = maybe_to orelse return null;
+        return .{ .to = to_address, .writers = writers };
+    }
+
     pub fn send(self: @This(), log: anytype, io: std.Io, socket: std.Io.net.Socket) !void {
         // Shortcut for no-ops.
-        if (self.writers[0] == null) {
-            return;
-        }
+        if (self.writers[0] == null) return;
 
         // Convert to outgoing messages
         var messages_buffer: [2]std.Io.net.OutgoingMessage = undefined;

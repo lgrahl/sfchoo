@@ -18,13 +18,21 @@ const ProtocolVersion = enum(u16) {
     _,
 };
 
+const ContentType = enum(u8) {
+    alert = 21,
+    handshake = 22,
+    application_data = 23,
+    ack = 26,
+    _,
+};
+
 const Record = union(enum) {
     const LegacyHeader = packed struct {
         length: u16,
         sequence_number: u48,
         epoch: u16,
         legacy_version: ProtocolVersion = .dtls_1_2,
-        type: std.crypto.tls.ContentType,
+        type: ContentType,
 
         const sequence_number_range = .{ 5, 11 };
     };
@@ -163,7 +171,7 @@ const Record = union(enum) {
 
         fn decodeInnerPlaintext(
             payload: []u8,
-        ) error{InvalidInnerPlaintext}!struct { std.crypto.tls.ContentType, []u8 } {
+        ) error{InvalidInnerPlaintext}!struct { ContentType, []u8 } {
             // Find the content type, discarding any padding zeroes.
             var iterator = std.mem.reverseIterator(payload);
             while (iterator.next()) |byte| {
@@ -179,10 +187,10 @@ const Record = union(enum) {
     legacy: Legacy,
     unified: Unified,
 
-    fn unexpectedContentType(log: anytype, content_type: std.crypto.tls.ContentType) !noreturn {
+    fn unexpectedContentType(log: anytype, content_type: ContentType) !noreturn {
         log.debug(
             "Unexpected content type {s}",
-            .{std.enums.tagName(std.crypto.tls.ContentType, content_type) orelse "?"},
+            .{std.enums.tagName(ContentType, content_type) orelse "?"},
         );
         return error.UnexpectedContentType;
     }
@@ -478,30 +486,43 @@ const handshake = struct {
         sequence_number: u48,
         payload: union(enum) {
             handshake: Payload,
+            acknowledgements: Payload,
             alert: []const u8,
         },
 
-        inline fn handshakePayloadFromLegacy(legacy_record: Record.Legacy) @This() {
+        inline fn payloadFromLegacy(
+            comptime payload_tag: enum { handshake, acknowledgements },
+            legacy_record: Record.Legacy,
+        ) @This() {
             return .{
                 .sequence_number = legacy_record.header.sequence_number,
-                .payload = .{ .handshake = .{
-                    .epoch = 0,
-                    .reader = std.Io.Reader.fixed(legacy_record.payload),
-                } },
+                .payload = @unionInit(
+                    @FieldType(@This(), "payload"),
+                    @tagName(payload_tag),
+                    .{
+                        .epoch = 0,
+                        .reader = std.Io.Reader.fixed(legacy_record.payload),
+                    },
+                ),
             };
         }
 
-        inline fn handshakePayloadFromUnified(
+        inline fn payloadFromUnified(
+            comptime payload_tag: enum { handshake, acknowledgements },
             unified_record: Record.Unified,
             record_sn: u48,
             payload: []const u8,
         ) @This() {
             return .{
                 .sequence_number = record_sn,
-                .payload = .{ .handshake = .{
-                    .epoch = unified_record.header.truncated_epoch,
-                    .reader = std.Io.Reader.fixed(payload),
-                } },
+                .payload = @unionInit(
+                    @FieldType(@This(), "payload"),
+                    @tagName(payload_tag),
+                    .{
+                        .epoch = unified_record.header.truncated_epoch,
+                        .reader = std.Io.Reader.fixed(payload),
+                    },
+                ),
             };
         }
 
@@ -514,6 +535,20 @@ const handshake = struct {
 
         inline fn alertPayloadFromLegacy(legacy_record: Record.Legacy) @This() {
             return alertPayload(legacy_record.header.sequence_number, legacy_record.payload);
+        }
+    };
+
+    const RecordAcknowledgements = struct {
+        epoch: u2,
+        sequence_numbers: []align(1) const u48,
+
+        fn from(payload: *Payload) !@This() {
+            payload.reader.discardAll(2) catch return error.InvalidAckRecord;
+            const n_sequence_numbers = std.math.divExact(usize, payload.reader.bufferedLen(), 6) catch
+                return error.InvalidAckRecord;
+            const sequence_numbers = extension.Reader
+                .takeIntArray(&payload.reader, u48, .big, n_sequence_numbers) catch return error.InvalidAckRecord;
+            return .{ .epoch = payload.epoch, .sequence_numbers = sequence_numbers };
         }
     };
 
@@ -977,60 +1012,115 @@ const retransmission = struct {
     };
 
     const BufferedRecord = struct {
+        // Acts as a circual buffer for sequence numbers.
+        //
+        // We can track up to 8 consecutive sequence numbers. If an ack refers something outside
+        // of that window, we cannot associate it and will continue retransmitting the same record
+        // (which isn't really a problem).
+        //
+        // Note: As a design decision of using a u8, the whole handshake must be finished within
+        // 256 records, including those used for retransmissions. IMO, a reasonable assumption.
+        const SequenceNumbers = struct {
+            values: [8]u8 = @splat(0),
+            position: u3 = 1, // wrapping at 8
+            length: u3 = 0, // minus one, saturating at 7
+
+            fn init(initial: u8) @This() {
+                var numbers = @This(){};
+                numbers.values[0] = initial;
+                return numbers;
+            }
+
+            fn add(self: *@This(), value: u8) void {
+                self.values[self.position] = value;
+                self.position +%= 1;
+                self.length +|= 1;
+            }
+
+            inline fn contains(self: @This(), value: anytype) bool {
+                if (value > std.math.maxInt(u8)) return false;
+                return std.mem.findScalar(u8, self.values[0 .. self.length + 1], @intCast(value)) != null;
+            }
+
+            inline fn containsAny(self: @This(), values: anytype) bool {
+                for (values) |value| if (self.contains(value)) return true;
+                return false;
+            }
+        };
+
+        sequence_numbers: SequenceNumbers,
         buffer: [packet.OutgoingPacket.capacity]u8 = undefined,
         length: usize,
 
-        fn from(data: []const u8) @This() {
-            var record = BufferedRecord{ .length = data.len };
+        fn from(sequence_number: u48, data: []const u8) error{RetryAttemptsExceeded}!@This() {
+            if (sequence_number > std.math.maxInt(u8)) {
+                return error.RetryAttemptsExceeded;
+            }
+            var record = BufferedRecord{
+                .sequence_numbers = SequenceNumbers.init(@intCast(sequence_number)),
+                .length = data.len,
+            };
             @memcpy(record.buffer[0..data.len], data);
             return record;
         }
 
-        inline fn buffered(self: @This()) []const u8 {
-            return self.buffer[0..self.length];
+        fn retransmitEpoch0(
+            self: *@This(),
+            local_record_sn: *integer.SequenceNumber(u48),
+            outgoing_buffer: *[packet.OutgoingPacket.capacity]u8,
+        ) error{RetryAttemptsExceeded}!std.Io.Writer {
+            const sequence_number = local_record_sn.next() catch return error.RetryAttemptsExceeded;
+            if (sequence_number > std.math.maxInt(u8)) return error.RetryAttemptsExceeded;
+            var outgoing_writer = std.Io.Writer.fixed(outgoing_buffer);
+
+            // Write buffered data and update the legacy header.
+            outgoing_writer.writeAll(self.buffer[0..self.length]) catch unreachable;
+            std.mem.writeInt(
+                u48,
+                outgoing_writer.buffered()[Record.LegacyHeader.sequence_number_range.@"0"..Record.LegacyHeader.sequence_number_range.@"1"],
+                sequence_number,
+                .big,
+            );
+
+            // Add the sequence number.
+            self.sequence_numbers.add(@intCast(sequence_number));
+            return outgoing_writer;
+        }
+
+        fn retransmitEpoch2(
+            self: *@This(),
+            comptime role: Role,
+            local_record_sn: *integer.SequenceNumber(u48),
+            handshake_cipher: crypto.HandshakeCipher.Variant,
+            outgoing_buffer: *[packet.OutgoingPacket.capacity]u8,
+        ) error{RetryAttemptsExceeded}!std.Io.Writer {
+            const sequence_number = local_record_sn.next() catch return error.RetryAttemptsExceeded;
+            if (sequence_number > std.math.maxInt(u8)) return error.RetryAttemptsExceeded;
+            var outgoing_writer = std.Io.Writer.fixed(outgoing_buffer);
+
+            // Write buffered data.
+            outgoing_writer.writeAll(self.buffer[0..self.length]) catch unreachable;
+
+            // Update the unified header.
+            const unified_header = outgoing_writer.buffered()[0..Record.UnifiedHeader.encoded_length];
+            Record.UnifiedHeader.encode(unified_header, 2, sequence_number);
+
+            // Encrypt handshake messages.
+            switch (handshake_cipher) {
+                inline else => |*handshake_cipher_| handshake_cipher_.cipher.select(role)
+                    .encrypt(sequence_number, unified_header, &outgoing_writer) catch unreachable,
+            }
+
+            // Add the sequence number.
+            self.sequence_numbers.add(@intCast(sequence_number));
+            return outgoing_writer;
         }
     };
-
-    inline fn rewriteEpoch0Record(
-        record_data: []const u8,
-        sequence_number: u48,
-        outgoing_writer: *std.Io.Writer,
-    ) void {
-        outgoing_writer.writeAll(record_data) catch unreachable;
-
-        // Update the legacy header.
-        std.mem.writeInt(
-            u48,
-            outgoing_writer.buffered()[Record.LegacyHeader.sequence_number_range.@"0"..Record.LegacyHeader.sequence_number_range.@"1"],
-            sequence_number,
-            .big,
-        );
-    }
-
-    inline fn rewriteEpoch2Record(
-        comptime role: Role,
-        record_data: []const u8,
-        sequence_number: u48,
-        handshake_cipher: crypto.HandshakeCipher.Variant,
-        outgoing_writer: *std.Io.Writer,
-    ) void {
-        outgoing_writer.writeAll(record_data) catch unreachable;
-
-        // Update the unified header.
-        const unified_header = outgoing_writer.buffered()[0..Record.UnifiedHeader.encoded_length];
-        Record.UnifiedHeader.encode(unified_header, 2, sequence_number);
-
-        // Encrypt handshake messages.
-        switch (handshake_cipher) {
-            inline else => |*handshake_cipher_| handshake_cipher_.cipher.select(role)
-                .encrypt(sequence_number, unified_header, outgoing_writer) catch unreachable,
-        }
-    }
 };
 
 /// DRY abstractions that don't fit in any specific category above.
 const state_common = struct {
-    fn acceptEpoch2HandshakeOrAlert(
+    fn acceptEpoch2Payload(
         log: anytype,
         comptime role: Role,
         context: handshake.Context,
@@ -1049,7 +1139,9 @@ const state_common = struct {
         const content_type, payload = try Record.Unified.decodeInnerPlaintext(payload);
         switch (content_type) {
             .handshake => return handshake.ProcessedRecord
-                .handshakePayloadFromUnified(unified_record.*, sequence_number, payload),
+                .payloadFromUnified(.handshake, unified_record.*, sequence_number, payload),
+            .ack => return handshake.ProcessedRecord
+                .payloadFromUnified(.acknowledgements, unified_record.*, sequence_number, payload),
             .alert => return handshake.ProcessedRecord.alertPayload(sequence_number, payload),
             else => try Record.unexpectedContentType(log, content_type),
         }
@@ -1100,39 +1192,62 @@ const ServerExpectClientHello = struct {
     };
 
     const Retransmitter = struct {
-        epoch_0_record: retransmission.BufferedRecord,
-        epoch_2_record: retransmission.BufferedRecord,
+        epoch_0_record: ?retransmission.BufferedRecord,
+        epoch_2_record: ?retransmission.BufferedRecord,
 
         fn retransmit(
-            self: @This(),
+            self: *@This(),
             local_record_sn: *integer.SequenceNumber(u48),
             handshake_cipher: crypto.HandshakeCipher.Variant,
+            maybe_acknowledgements: ?handshake.RecordAcknowledgements,
             outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
-        ) ![2]std.Io.Writer {
-            log.debug("Retransmitting server hello, [...], finished", .{});
+        ) ![2]?std.Io.Writer {
+            // Handle any acknowledgements.
+            if (maybe_acknowledgements) |acknowledgements| {
+                if (self.epoch_0_record) |epoch_0_record| {
+                    if (acknowledgements.epoch == 0 and epoch_0_record.sequence_numbers.containsAny(acknowledgements.sequence_numbers)) {
+                        log.debug("Server hello has been acknowledged", .{});
+                        self.epoch_0_record = null;
+                    }
+                }
+                if (self.epoch_2_record) |epoch_2_record| {
+                    if (acknowledgements.epoch == 2 and epoch_2_record.sequence_numbers.containsAny(acknowledgements.sequence_numbers)) {
+                        log.debug("Encrypted extensions, [...], finished have been acknowledged", .{});
+                        self.epoch_2_record = null;
+                    }
+                }
+            }
 
-            // Retransmit server hello.
-            var epoch_0_writer = std.Io.Writer.fixed(&outgoing_buffers[0]);
-            retransmission.rewriteEpoch0Record(
-                self.epoch_0_record.buffered(),
-                local_record_sn.next() catch return error.RetryAttemptsExceeded,
-                &epoch_0_writer,
-            );
+            var outgoing_writers: [2]?std.Io.Writer = .{ null, null };
+            var outgoing_index: u1 = 0;
 
-            // Retransmit encrypted extensions, [...], finished.
-            var epoch_2_writer = std.Io.Writer.fixed(&outgoing_buffers[1]);
-            retransmission.rewriteEpoch2Record(
-                .server,
-                self.epoch_2_record.buffered(),
-                local_record_sn.next() catch return error.RetryAttemptsExceeded,
-                handshake_cipher,
-                &epoch_2_writer,
-            );
-            return .{ epoch_0_writer, epoch_2_writer };
+            // Retransmit server hello (if not yet acknowledged).
+            if (self.epoch_0_record) |*epoch_0_record| {
+                log.debug("Retransmitting server hello", .{});
+                outgoing_writers[outgoing_index] = try epoch_0_record.retransmitEpoch0(
+                    local_record_sn,
+                    &outgoing_buffers[outgoing_index],
+                );
+                outgoing_index += 1;
+            }
+
+            // Retransmit encrypted extensions, [...], finished (if not yet acknowledged).
+            if (self.epoch_2_record) |*epoch_2_record| {
+                log.debug("Retransmitting encrypted extensions, [...], finished", .{});
+                outgoing_writers[outgoing_index] = try epoch_2_record.retransmitEpoch2(
+                    .server,
+                    local_record_sn,
+                    handshake_cipher,
+                    &outgoing_buffers[outgoing_index],
+                );
+            }
+
+            return outgoing_writers;
         }
     };
 
     crypto_material: handshake.CryptoMaterial,
+    retransmitter: void = {},
     message_reassembler: ?handshake.MessageReassembler = null,
     retry_request_transcript: ?crypto.Transcript.Variant = null,
 
@@ -1144,6 +1259,9 @@ const ServerExpectClientHello = struct {
         handshake_sn_base: u1,
         outgoing_writers: *[2]std.Io.Writer,
     ) !struct { crypto.HandshakeCipher.Variant, Retransmitter } {
+        const epoch_0_sn = context.local_record_sn.next() catch return error.RetryAttemptsExceeded;
+        const epoch_2_sn = context.local_record_sn.next() catch return error.RetryAttemptsExceeded;
+
         // Respond with a server hello.
         var handshake_cipher: crypto.HandshakeCipher.Variant = handshake_cipher: {
             const Header = packed struct {
@@ -1213,8 +1331,7 @@ const ServerExpectClientHello = struct {
                     .record_header = .{
                         .type = .handshake,
                         .epoch = 0,
-                        .sequence_number = context.local_record_sn.next() catch
-                            return error.RetryAttemptsExceeded,
+                        .sequence_number = epoch_0_sn,
                         .length = @intCast(handshake.MessageHeader.header_length + server_hello.len),
                     },
                     .handshake_header = .{
@@ -1483,28 +1600,28 @@ const ServerExpectClientHello = struct {
         // Add the content type.
         extension.Writer.writeEnum(
             &outgoing_writers[1],
-            std.crypto.tls.ContentType.handshake,
+            ContentType.handshake,
             .big,
         ) catch unreachable;
 
         // Retain the epoch 2 record with the blank unified header and the plaintext payload for retransmission.
-        const epoch_2_record = retransmission.BufferedRecord.from(outgoing_writers[1].buffered());
+        const epoch_2_record = try retransmission.BufferedRecord
+            .from(epoch_2_sn, outgoing_writers[1].buffered());
 
         {
             // Write the unified header.
-            const sequence_number = context.local_record_sn.next() catch return error.RetryAttemptsExceeded;
-            Record.UnifiedHeader.encode(unified_header, 2, sequence_number);
+            Record.UnifiedHeader.encode(unified_header, 2, epoch_2_sn);
 
             // Encrypt handshake messages.
             switch (handshake_cipher) {
                 inline else => |*handshake_cipher_| handshake_cipher_.cipher.server
-                    .encrypt(sequence_number, unified_header, &outgoing_writers[1]) catch unreachable,
+                    .encrypt(epoch_2_sn, unified_header, &outgoing_writers[1]) catch unreachable,
             }
         }
 
         // Create the retransmitter.
         const retransmitter: Retransmitter = .{
-            .epoch_0_record = retransmission.BufferedRecord.from(epoch_0_record),
+            .epoch_0_record = try retransmission.BufferedRecord.from(epoch_0_sn, epoch_0_record),
             .epoch_2_record = epoch_2_record,
         };
         return .{ handshake_cipher, retransmitter };
@@ -1801,10 +1918,11 @@ const ServerExpectClientHello = struct {
         incoming_record: *Record,
     ) !handshake.ProcessedRecord {
         switch (incoming_record.*) {
-            // We accept an unencrypted handshake payload or an alert.
+            // We accept an unencrypted handshake payload, acknowledgements or an alert.
             .legacy => |legacy_record| {
                 switch (legacy_record.header.type) {
-                    .handshake => return handshake.ProcessedRecord.handshakePayloadFromLegacy(legacy_record),
+                    .handshake => return handshake.ProcessedRecord.payloadFromLegacy(.handshake, legacy_record),
+                    .ack => return handshake.ProcessedRecord.payloadFromLegacy(.acknowledgements, legacy_record),
                     .alert => return handshake.ProcessedRecord.alertPayloadFromLegacy(legacy_record),
                     else => try Record.unexpectedContentType(log, legacy_record.header.type),
                 }
@@ -1932,10 +2050,6 @@ const ServerExpectClientHello = struct {
             .{ outgoing_writers[0], outgoing_writers[1] },
         };
     }
-
-    inline fn handleTimeout(_: *@This(), _: *handshake.Context, _: *[2][packet.OutgoingPacket.capacity]u8) !@TypeOf(null) {
-        return null;
-    }
 };
 
 // We have sent server hello, [...], finished (flight 1) and now expect client certificate,
@@ -1959,11 +2073,12 @@ const ServerExpectCertificate = struct {
         switch (incoming_record.*) {
             // We accept encrypted records of epoch 2. We only accept alerts and handshake payloads.
             .unified => |*unified_record| return state_common
-                .acceptEpoch2HandshakeOrAlert(log, .client, context, self.handshake_cipher, unified_record),
+                .acceptEpoch2Payload(log, .client, context, self.handshake_cipher, unified_record),
 
-            // We accept an unencrypted alert since encryption has not been fully established yet.
+            // We accept unencrypted acknowledgements and alert since encryption has not been fully established yet.
             .legacy => |legacy_record| {
                 switch (legacy_record.header.type) {
+                    .ack => return handshake.ProcessedRecord.payloadFromLegacy(.acknowledgements, legacy_record),
                     .alert => return handshake.ProcessedRecord.alertPayloadFromLegacy(legacy_record),
                     else => try Record.unexpectedContentType(log, legacy_record.header.type),
                 }
@@ -2051,17 +2166,18 @@ const ServerExpectCertificate = struct {
         };
     }
 
-    inline fn handleTimeout(
+    inline fn triggerRetransmission(
         self: *@This(),
         context: *handshake.Context,
+        maybe_acknowledgements: ?handshake.RecordAcknowledgements,
         outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
-    ) !?[2]?std.Io.Writer {
-        const outgoing_writers = try self.retransmitter.retransmit(
+    ) ![2]?std.Io.Writer {
+        return self.retransmitter.retransmit(
             &context.remote_record_sn,
             self.handshake_cipher,
+            maybe_acknowledgements,
             outgoing_buffers,
         );
-        return .{ outgoing_writers[0], outgoing_writers[1] };
     }
 };
 
@@ -2076,6 +2192,7 @@ const ServerExpectCertificateVerify = struct {
     handshake_cipher: crypto.HandshakeCipher.Variant,
     application_cipher: crypto.ApplicationCipher.Variant,
     public_key: x509.PublicKey,
+    retransmitter: void = {},
     message_reassembler: ?handshake.MessageReassembler = null,
 
     fn processRecord(
@@ -2086,7 +2203,7 @@ const ServerExpectCertificateVerify = struct {
         switch (incoming_record.*) {
             // We accept encrypted records of epoch 2. We only accept alerts and handshake payloads.
             .unified => |*unified_record| return state_common
-                .acceptEpoch2HandshakeOrAlert(log, .client, context, self.handshake_cipher, unified_record),
+                .acceptEpoch2Payload(log, .client, context, self.handshake_cipher, unified_record),
 
             // We have confirmation that our previous flight was received, so we do no longer accept legacy records.
             .legacy => {
@@ -2158,12 +2275,9 @@ const ServerExpectCertificateVerify = struct {
             .application_cipher = self.application_cipher,
         };
     }
-
-    inline fn handleTimeout(_: *@This(), _: *handshake.Context, _: *[2][packet.OutgoingPacket.capacity]u8) !@TypeOf(null) {
-        return null;
-    }
 };
 
+// We have confirmation that our previous flight was received and now expect a client finished.
 const ServerExpectFinished = struct {
     const log = std.log.scoped(.dtls_server_fin);
 
@@ -2172,6 +2286,7 @@ const ServerExpectFinished = struct {
 
     handshake_cipher: crypto.HandshakeCipher.Variant,
     application_cipher: crypto.ApplicationCipher.Variant,
+    retransmitter: void = {},
     message_reassembler: ?handshake.MessageReassembler = null,
 
     fn processRecord(
@@ -2182,7 +2297,7 @@ const ServerExpectFinished = struct {
         switch (incoming_record.*) {
             // We accept encrypted records of epoch 2. We only accept alerts and handshake payloads.
             .unified => |*unified_record| return state_common
-                .acceptEpoch2HandshakeOrAlert(log, .client, context, self.handshake_cipher, unified_record),
+                .acceptEpoch2Payload(log, .client, context, self.handshake_cipher, unified_record),
 
             // We have confirmation that our previous flight was received, so we do no longer accept legacy records.
             .legacy => {
@@ -2209,10 +2324,6 @@ const ServerExpectFinished = struct {
         // Handle finished.
         try handleFinished(self.handshake_cipher, incoming_message);
         log.debug("Processed finished", .{});
-    }
-
-    inline fn handleTimeout(_: *@This(), _: *handshake.Context, _: *[2][packet.OutgoingPacket.capacity]u8) !@TypeOf(null) {
-        return null;
     }
 };
 
@@ -2259,7 +2370,7 @@ pub const PacketProcessingState = union(enum) {
 const HandleDataResult = struct {
     processing_state: PacketProcessingState,
     timer: Timer = .unchanged,
-    outgoing_writers: ?[2]?std.Io.Writer = .{ null, null },
+    outgoing_writers: [2]?std.Io.Writer = .{ null, null },
 
     const next_packet: @This() = .{ .processing_state = .done };
 
@@ -2303,7 +2414,7 @@ const HandshakePhase = struct {
                             log.debug("Discarding packet (cause={s})", .{@errorName(err)});
                             return .{ HandleDataResult.next_packet, null };
                         };
-                        const processed_record = state.processRecord(self.context, &incoming_record) catch |err| {
+                        var processed_record = state.processRecord(self.context, &incoming_record) catch |err| {
                             log.debug("Discarding record (cause={s})", .{@errorName(err)});
                             return .{ HandleDataResult.nextRecord(incoming_reader.*), null };
                         };
@@ -2313,10 +2424,34 @@ const HandshakePhase = struct {
 
                         // Handle record variant.
                         switch (processed_record.payload) {
-                            .handshake => |handshake_payload| break :handshake_payload handshake_payload,
-                            .alert => |alert_payload| {
-                                alert.handlePayload(log, alert_payload) catch |err|
-                                    log.debug("Discarding record (cause={s})", .{@errorName(err)});
+                            .handshake => |payload| break :handshake_payload payload,
+
+                            .acknowledgements => |*payload| {
+                                if (@FieldType(CurrentState, "retransmitter") == void) {
+                                    return .{ HandleDataResult.nextRecord(incoming_reader.*), null };
+                                }
+                                const acknowledgements = handshake.RecordAcknowledgements.from(payload) catch |err| {
+                                    log.debug("Discarding acknowledgement record (cause={s})", .{@errorName(err)});
+                                    return .{ HandleDataResult.nextRecord(incoming_reader.*), null };
+                                };
+                                const outgoing_writers = state.triggerRetransmission(
+                                    &self.context,
+                                    acknowledgements,
+                                    outgoing_buffers,
+                                ) catch |err| {
+                                    log.debug("Discarding acknowledgement record (cause={s})", .{@errorName(err)});
+                                    return .{ HandleDataResult.nextRecord(incoming_reader.*), null };
+                                };
+                                return .{ .{
+                                    .processing_state = PacketProcessingState.nextRecord(incoming_reader.*),
+                                    .timer = .unchanged,
+                                    .outgoing_writers = outgoing_writers,
+                                }, null };
+                            },
+
+                            .alert => |payload| {
+                                alert.handlePayload(log, payload) catch |err|
+                                    log.debug("Discarding alert record (cause={s})", .{@errorName(err)});
                                 return .{ HandleDataResult.nextRecord(incoming_reader.*), null };
                             },
                         }
@@ -2386,7 +2521,7 @@ const HandshakePhase = struct {
         const Result = struct {
             state: union(enum) { next: State, done: crypto.ApplicationCipher.Variant },
             timer: retransmission.Timer = .remove,
-            outgoing_writers: ?[2]?std.Io.Writer = null,
+            outgoing_writers: [2]?std.Io.Writer = .{ null, null },
         };
         const result: Result = result: switch (self.state) {
             .server_expect_client_hello => |state| {
@@ -2452,12 +2587,16 @@ const HandshakePhase = struct {
     inline fn handleTimeout(
         self: *@This(),
         outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
-    ) !struct { Timer, ?[2]?std.Io.Writer } {
+    ) !struct { Timer, [2]?std.Io.Writer } {
         switch (self.state) {
             inline else => |*state| {
-                const outgoing_writers = try state.handleTimeout(&self.context, outgoing_buffers) orelse
-                    return .{ .remove, null };
-                return .{ retransmission.Timer.default, outgoing_writers };
+                if (@FieldType(@TypeOf(state.*), "retransmitter") == void) return .{ .remove, .{ null, null } };
+                const outgoing_writers = try state
+                    .triggerRetransmission(&self.context, null, outgoing_buffers);
+                return .{
+                    if (outgoing_writers[0] != null) retransmission.Timer.default else .remove,
+                    outgoing_writers,
+                };
             },
         }
     }
@@ -2540,9 +2679,9 @@ pub const DtlsTransport = struct {
     pub inline fn handleTimeout(
         self: *@This(),
         outgoing_buffers: *[2][packet.OutgoingPacket.capacity]u8,
-    ) !struct { Timer, ?[2]?std.Io.Writer } {
+    ) !struct { Timer, [2]?std.Io.Writer } {
         return switch (self.state) {
-            .application => .{ .remove, null },
+            .application => .{ .remove, .{ null, null } },
             .handshake => |handshake_phase| handshake_phase.handleTimeout(outgoing_buffers),
         };
     }
