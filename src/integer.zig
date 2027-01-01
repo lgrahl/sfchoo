@@ -31,12 +31,34 @@ pub inline fn closest(
     return candidate;
 }
 
-pub fn SequenceNumber(comptime T: type) type {
+pub fn SequenceNumberCounter(comptime T: type) type {
+    const Value = switch (@typeInfo(T)) {
+        .int => struct {
+            inline fn wrap(value: T) T {
+                return value;
+            }
+            inline fn unwrap(value: T) T {
+                return value;
+            }
+        },
+        .@"struct" => struct {
+            const Raw = @FieldType(T, "value");
+            inline fn wrap(value: Raw) T {
+                return .{ .value = value };
+            }
+            inline fn unwrap(value: T) Raw {
+                return value.value;
+            }
+        },
+        else => @compileError(@typeName(T) ++ " unsupported for SequenceNumber"),
+    };
+
     return struct {
         value: T,
 
         pub inline fn peekNext(self: @This()) error{SequenceNumberOverflow}!T {
-            return std.math.add(T, self.value, 1) catch return error.SequenceNumberOverflow;
+            return Value.wrap(std.math.add(Value.Raw, Value.unwrap(self.value), 1) catch
+                return error.SequenceNumberOverflow);
         }
 
         pub inline fn next(self: *@This()) error{SequenceNumberOverflow}!T {
@@ -46,7 +68,7 @@ pub fn SequenceNumber(comptime T: type) type {
         }
 
         pub inline fn advanceTo(self: *@This(), value: T) T {
-            if (self.value < value) {
+            if (Value.unwrap(self.value) < Value.unwrap(value)) {
                 self.value = value;
             }
             return self.value;
